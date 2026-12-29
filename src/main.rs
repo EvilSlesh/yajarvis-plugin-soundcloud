@@ -37,8 +37,7 @@ const COMMAND_SEARCH_WAIT: Duration = Duration::from_millis(1100);
 /// The core's requests to play (`provider::searches`) are answered within this; a slower search goes on after the
 /// answer. The core serves the plugin's calls one at a time: meanwhile its «стоп» and the state it asks for wait.
 const CALL_WAIT: Duration = Duration::from_millis(1500);
-/// Values of the proxy setting that mean «no proxy»: the panel keeps a password field when it is left empty.
-const NO_PROXY: &[&str] = &["нет", "-", "без прокси", "direct", "none", "off"];
+
 /// The queue is kept in the plugin's own folder (the core starts it in `plugins/soundcloud/data`, which an update of
 /// the plugin leaves as it is), next to the client_id.
 const KEPT_QUEUE: &str = "queue.json";
@@ -60,9 +59,17 @@ fn flag(value: Option<&Value>, default: bool) -> bool {
     }
 }
 
-fn proxy_of(settings: &Map<String, Value>) -> String {
-    let proxy = settings.get("proxy").and_then(Value::as_str).unwrap_or("").trim();
-    if NO_PROXY.contains(&proxy.to_lowercase().as_str()) { String::new() } else { proxy.to_owned() }
+/// The core's VPN route for this plugin: the «network» command answers {socks, user, pass}; a socks5 address
+/// out of it, or an empty string when the core has no route for the plugin.
+fn route_proxy(route: &Value) -> String {
+    let Some(socks) = route.get("socks").and_then(Value::as_str) else { return String::new() };
+    let user = route.get("user").and_then(Value::as_str).unwrap_or("");
+    let pass = route.get("pass").and_then(Value::as_str).unwrap_or("");
+    if user.is_empty() {
+        format!("socks5://{socks}")
+    } else {
+        format!("socks5://{user}:{pass}@{socks}")
+    }
 }
 
 struct SoundCloud {
@@ -85,8 +92,8 @@ struct SoundCloud {
 
 impl SoundCloud {
     fn new(settings: &Map<String, Value>, info: Value) -> Self {
-        let proxy = proxy_of(settings);
-        let client = Client::new(Some(PathBuf::from("client_id.txt")), &proxy);
+        // The proxy is no longer a setting of the plugin: the core's VPN route is requested at start.
+        let client = Client::new(Some(PathBuf::from("client_id.txt")), "");
         let make_sink: MakeSink = Arc::new(|rate: u32, channels: usize, flags: Arc<Flags>| -> std::io::Result<Box<dyn Sink>> {
             Ok(Box::new(AplaySink::open(rate, channels, flags)?))
         });
@@ -102,28 +109,21 @@ impl SoundCloud {
             info,
             events: AtomicU64::new(0),
             last_event: Mutex::new(String::new()),
-            proxy_set: Mutex::new(!proxy.is_empty()),
+            proxy_set: Mutex::new(false),
             memory: Mutex::new(Memory::default()),
             verbose: AtomicBool::new(false),
             counting: Arc::new(AtomicBool::new(true)),
             core_volume: Mutex::new(CoreVolume::default()),
         };
-        this.apply(settings, false);
+        this.apply(settings);
         // The core starts the plugin in its own folder: on the speaker that is `counter::SPEAKER_DIR`.
         counter::start(std::env::current_dir().ok(), VERSION, this.counting.clone());
         this
     }
 
-    /// Settings from the panel: the proxy, «оригиналы первыми», the profile, the plugin's own volume, «подробный
-    /// журнал» and «счётчик установок».
-    fn apply(&self, settings: &Map<String, Value>, proxy_too: bool) {
-        if proxy_too {
-            let proxy = proxy_of(settings);
-            match self.player.client().set_proxy(&proxy) {
-                Ok(()) => *self.proxy_set.lock().unwrap() = !proxy.is_empty(),
-                Err(e) => eprintln!("soundcloud: прокси не принят: {e}"),
-            }
-        }
+    /// Settings from the panel: «оригиналы первыми», the profile, the plugin's own volume, «подробный
+    /// журнал» and «счётчик установок». The proxy is the core's VPN route, not a setting.
+    fn apply(&self, settings: &Map<String, Value>) {
         let originals = settings.get("originals").and_then(Value::as_str).is_none_or(|v| v != "нет");
         self.player.client().set_originals(originals);
         if let Some(profile) = settings.get("profile").and_then(Value::as_str) {
@@ -143,10 +143,10 @@ impl SoundCloud {
     fn status_text(&self) -> String {
         let model = self.info["model"].as_str().unwrap_or("неизвестна");
         format!(
-            "Версия {VERSION}, модель колонки {model}. Событий разговора получено {}, последнее: {}. Прокси {}. {}",
+            "Версия {VERSION}, модель колонки {model}. Событий разговора получено {}, последнее: {}. Маршрут VPN: {}. {}",
             self.events.load(Ordering::Relaxed),
             self.last_event.lock().unwrap().as_str(),
-            if *self.proxy_set.lock().unwrap() { "задан" } else { "не задан" },
+            if *self.proxy_set.lock().unwrap() { "через ядро" } else { "прямой" },
             playing_text(&self.player),
         )
     }
@@ -464,7 +464,7 @@ impl Plugin for SoundCloud {
     }
 
     fn configure(&self, settings: Map<String, Value>) {
-        self.apply(&settings, true);
+        self.apply(&settings);
     }
 
     fn stop(&self) {
@@ -491,9 +491,59 @@ impl Plugin for SoundCloud {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
-    process::serve(|init| {
-        eprintln!("soundcloud {VERSION}: запуск");
-        Ok(Box::new(SoundCloud::new(&init.settings, init.info)))
-    })
-    .await
+    // The sdk's serve loop only answers the core; this plugin also asks the core once, at start, for
+    // its VPN route («network»), so the loop is written out here on the same frames.
+    use jarvis_plugin_sdk::process::{read_frame, write_frame, API};
+    let mut input = tokio::io::stdin();
+    let mut output = tokio::io::stdout();
+    let init = read_frame(&mut input).await?;
+    if init["method"] != "init" || init["params"]["api"] != API {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Unsupported plugin protocol"));
+    }
+    let settings = init["params"]["settings"].as_object().cloned().unwrap_or_default();
+    let info = init["params"]["info"].clone();
+    let plugin = SoundCloud::new(&settings, info);
+    eprintln!("soundcloud {VERSION}: запуск");
+    let route = match write_frame(&mut output, &serde_json::json!({"method": "network", "params": {}})).await {
+        Ok(()) => match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut input)).await {
+            Ok(Ok(frame)) => Some(frame),
+            _ => None,
+        },
+        Err(error) => {
+            eprintln!("soundcloud: запрос маршрута не ушёл: {error}");
+            None
+        }
+    };
+    let proxy = route.and_then(|frame| frame.get("result").cloned()).map(|r| route_proxy(&r));
+    match proxy {
+        Some(proxy) if !proxy.is_empty() => {
+            match plugin.player.client().set_proxy(&proxy) {
+                Ok(()) => *plugin.proxy_set.lock().unwrap() = true,
+                Err(e) => eprintln!("soundcloud: маршрут не принят: {e}"),
+            }
+            eprintln!("soundcloud: иду через VPN ядра");
+        }
+        _ => eprintln!("soundcloud: маршрута у ядра нет, иду напрямую"),
+    }
+    write_frame(&mut output, &serde_json::json!({"result": {"api": API, "tools": plugin.tools()}})).await?;
+    loop {
+        let call = read_frame(&mut input).await?;
+        let method = call["method"].as_str().unwrap_or("");
+        let params = call["params"].clone();
+        let result = match method {
+            "shutdown" => break,
+            "configure" => {
+                plugin.configure(params.as_object().cloned().unwrap_or_default());
+                Ok(Value::Null)
+            }
+            _ => plugin.request(method, params).await,
+        };
+        let reply = match result {
+            Ok(value) => serde_json::json!({"result": value}),
+            Err(error) => serde_json::json!({"error": error}),
+        };
+        write_frame(&mut output, &reply).await?;
+    }
+    plugin.stop();
+    Ok(())
 }
