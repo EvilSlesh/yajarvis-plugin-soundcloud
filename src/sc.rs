@@ -971,7 +971,7 @@ impl Client {
         Ok(Vec::new())
     }
 
-    fn playlist(&self, id: u64) -> Res<Vec<Track>> {
+    pub fn playlist(&self, id: u64) -> Res<Vec<Track>> {
         let v = self.api(&format!("/playlists/{id}"), &[])?;
         self.tracks_of(&v)
     }

@@ -534,6 +534,39 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             let from = if absolute { 0.0 } else { player.position_ms() as f64 };
             done(player, player.seek((from + delta * 1000.0).max(0.0) as u64))
         }
+        "library" => {
+            let list = player
+                .client()
+                .my_playlists()
+                .map_err(|e| failed(e.as_ref()))?;
+            let playlists: Vec<Value> = list
+                .iter()
+                .map(|(id, title)| {
+                    json!({
+                        "ID": format!("scpl:{id}"),
+                        "Title": title,
+                        "Author": "",
+                        "Art": "",
+                        "Url": "",
+                    })
+                })
+                .collect();
+            Ok(json!({"value": json!({"playlists": playlists}), "state": remote(player)}))
+        }
+        "playlist_items" => {
+            let id: u64 = text("id")
+                .trim_start_matches("scpl:")
+                .parse()
+                .map_err(|_| "такого плейлиста в SoundCloud нет".to_owned())?;
+            let items: Vec<Value> = player
+                .client()
+                .playlist(id)
+                .map_err(|e| failed(e.as_ref()))?
+                .iter()
+                .map(track_json)
+                .collect();
+            Ok(json!({"value": json!({"tracks": items}), "state": remote(player)}))
+        }
         // No login to SoundCloud: no likes of its own, no library, no talk about what to play («respond»). The words
         // «неизвестная команда» tell the core to stop asking.
         _ => Err(format!("неизвестная команда: {op}")),
