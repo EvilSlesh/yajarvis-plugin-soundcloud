@@ -121,6 +121,8 @@ const FEED_PAGES: usize = 3;
 const FEED_LIMIT: &str = "50";
 /// The most «новые треки» and «топ треков» hold.
 const FEED_MAX: usize = 100;
+/// How many taste words (genres and tags of the likes) seed the «радар новинок», one search each.
+const RADAR_WORDS: usize = 3;
 
 /// The likes last read: whose (the profile's link), when, the profile's name and the tracks.
 struct LikesCache {
@@ -470,6 +472,8 @@ pub struct Client {
     rec_cache: Arc<Mutex<Option<(String, Instant, Vec<Track>)>>>,
     /// The global «новые треки» and «топ треков» (when, the two lists), kept for `LIKES_FRESH`.
     feed_cache: Arc<Mutex<Option<(Instant, Vec<Track>, Vec<Track>)>>>,
+    /// The «радар новинок» (whose likes seeded it, when, the tracks), kept for `LIKES_FRESH`.
+    radar_cache: Arc<Mutex<Option<(String, Instant, Vec<Track>)>>>,
 }
 
 impl Client {
@@ -499,6 +503,7 @@ impl Client {
             fresh_cache: Arc::new(Mutex::new(None)),
             rec_cache: Arc::new(Mutex::new(None)),
             feed_cache: Arc::new(Mutex::new(None)),
+            radar_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -941,6 +946,78 @@ impl Client {
         Ok(top)
     }
 
+    /// The «радар новинок» of the player's library: the newest uploads that fit the listener's taste. The taste
+    /// words are the genres and tags of the profile's likes (up to `RADAR_WORDS` of them, one search each); the
+    /// answers are merged, ordered newest first here (SoundCloud's own sort of a search slips), and kept for
+    /// `LIKES_FRESH`. Needs a profile with likes to tell the taste from.
+    pub fn my_radar(&self) -> Res<Vec<Track>> {
+        let profile = self.profile.lock().unwrap().clone();
+        let link = profile_link(&profile).unwrap_or_default();
+        if let Some((kept, at, tracks)) = self.radar_cache.lock().unwrap().as_ref() {
+            if *kept == link && at.elapsed() < LIKES_FRESH {
+                return Ok(tracks.clone());
+            }
+        }
+        let (_, likes) = self.my_likes()?;
+        let mut words: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        'taste: for track in likes.iter().take(20) {
+            for word in track
+                .genre
+                .iter()
+                .chain(track.tag_list.iter())
+                .flat_map(|s| s.split([' ', ',', '"']))
+                .map(str::trim)
+                .filter(|w| w.chars().count() > 2)
+            {
+                let word = word.to_lowercase();
+                if seen.insert(word.clone()) {
+                    words.push(word);
+                    if words.len() >= RADAR_WORDS {
+                        break 'taste;
+                    }
+                }
+            }
+        }
+        if words.is_empty() {
+            return Err(ScError::Profile("в лайках не разобрать жанры: поставьте лайк разным трекам".into()).into());
+        }
+        let pages: Vec<Res<Vec<Track>>> = thread::scope(|scope| {
+            let jobs: Vec<_> = words
+                .iter()
+                .map(|word| {
+                    let word = word.clone();
+                    scope.spawn(move || -> Res<Vec<Track>> {
+                        let v = self.api("/search/tracks", &[("q", word.as_str()), ("limit", "50"), ("sort", "created_at"), ("linked_partitioning", "1")])?;
+                        Ok(serde_json::from_value::<Collection<Track>>(v)?.collection)
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("a radar search failed".into()))).collect()
+        });
+        let mut found: HashSet<u64> = HashSet::new();
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut last_err = None;
+        for page in pages {
+            match page {
+                Ok(list) => tracks.extend(list.into_iter().filter(|t| t.transcoding().is_some() && found.insert(t.id))),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if tracks.is_empty() {
+            return Err(last_err.unwrap_or_else(|| "радар новинок ничего не нашёл".into()));
+        }
+        tracks.sort_by(|a, b| b.created_at.as_deref().unwrap_or_default().cmp(a.created_at.as_deref().unwrap_or_default()));
+        tracks.truncate(FEED_MAX);
+        let tracks = self.by_originals("", self.hydrate(tracks)?.into_iter().filter(|t| t.transcoding().is_some()).collect());
+        if tracks.is_empty() {
+            return Err("радар новинок ничего не нашёл".into());
+        }
+        eprintln!("soundcloud: радар новинок: {} треков по вкусам «{}»", tracks.len(), words.join("», «"));
+        *self.radar_cache.lock().unwrap() = Some((link, Instant::now(), tracks.clone()));
+        Ok(tracks)
+    }
+
     /// The tracks of a genre or a mood by its SoundCloud tag («techno», «chill»): the most played of the first pages
     /// that can be played and fit it (`pick::unfit`), a few of an author at most, in a random order (a second
     /// «включи техно» is not the same list), originals first when that is the setting.
@@ -1028,6 +1105,8 @@ impl Client {
             *self.playlists_cache.lock().unwrap() = None;
             *self.fresh_cache.lock().unwrap() = None;
             *self.rec_cache.lock().unwrap() = None;
+            *self.feed_cache.lock().unwrap() = None;
+            *self.radar_cache.lock().unwrap() = None;
         }
         *current = profile;
     }

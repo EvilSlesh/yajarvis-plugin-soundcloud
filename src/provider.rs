@@ -159,6 +159,49 @@ fn playlist_named(client: &Client, query: &str) -> Res<Vec<Track>> {
     client.search_playlist(query)
 }
 
+/// The tracks of one library section by its id: what the panel opens («Мне нравится» is `liked`), starts with
+/// «Слушать всё» / «Вперемешку» (`play_playlist`) and reads (`playlist_items`) — the same ids everywhere.
+fn library_tracks(client: &Client, id: &str) -> Res<Vec<Track>> {
+    match id {
+        "liked" | "sc:likes" => {
+            let mut tracks: Vec<Track> = Vec::new();
+            let mut seen: HashSet<u64> = HashSet::new();
+            let local = load_local_likes();
+            if !local.is_empty() {
+                // The likes given on the speaker come first: the listener marked them themselves.
+                for t in client.by_ids(&local)? {
+                    if seen.insert(t.id) {
+                        tracks.push(t);
+                    }
+                }
+            }
+            if client.has_profile() {
+                match client.my_likes() {
+                    Ok((_, likes)) => tracks.extend(likes.into_iter().filter(|t| seen.insert(t.id))),
+                    Err(e) if tracks.is_empty() => return Err(e),
+                    Err(e) => eprintln!("soundcloud: лайки профиля: {e}"),
+                }
+            }
+            if tracks.is_empty() {
+                return Err("лайков пока нет: поставьте лайк играющему треку или укажите профиль SoundCloud в настройках плагина".into());
+            }
+            Ok(tracks)
+        }
+        "sc:rec" => client.my_recommendations(),
+        "sc:fresh" => Ok(client.my_fresh()?.1),
+        "sc:radar" => client.my_radar(),
+        "sc:top" => client.my_top_tracks(),
+        "sc:new" => client.my_new_tracks(),
+        other => {
+            let id: u64 = other
+                .trim_start_matches("scpl:")
+                .parse()
+                .map_err(|_| format!("такого плейлиста в SoundCloud нет: {other}"))?;
+            client.playlist(id)
+        }
+    }
+}
+
 /// The artist's popular tracks when the lookup for `how` found an account with enough of them to play.
 /// What the lookup of an artist gave.
 enum Artist {
@@ -258,8 +301,12 @@ pub fn snapshot(player: &Player) -> Value {
         "queue": left,
         // On the last track the radio may be bringing more: «дальше» waits for them.
         "can_next": left > 0 || status.as_ref().is_some_and(|s| s.running && s.filling),
-        "can_like": false,
-        "liked": false,
+        // The panel's hearts (YaJarvis 0.10.33+): `can_like` shows them, `liked_ids` (as the core's tracks are
+        // named, «sc:<номер>») keeps them filled. Only the likes given on the speaker are known here; the
+        // profile's own likes live in SoundCloud and are read when «Мне нравится» is opened.
+        "can_like": true,
+        "liked": track.as_ref().is_some_and(|t| load_local_likes().contains(&t.id)),
+        "liked_ids": load_local_likes().iter().map(|id| format!("sc:{id}")).collect::<Vec<_>>(),
         "repeat": status.as_ref().is_some_and(|s| s.repeat),
         // The panel (YaJarvis 0.10.33) shows its «Радио» only to a source that tells it.
         "radio": player.radio_now(),
@@ -459,10 +506,21 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             Ok(json!({"value": track_json(&first), "state": remote(player)}))
         }
         // «Включи мой плейлист Дорога (вперемешку)» through the core: the owner's playlist first, then a search.
+        // The panel's «Слушать всё» / «Вперемешку» on a section or a playlist names it by its library id.
         "play_playlist" => {
+            let id = args.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("").to_owned();
             let query = text("query");
             let ticket = player.begin();
-            let mut tracks = playlist_named(player.client(), &query).map_err(|e| failed(e.as_ref()))?;
+            let mut tracks = if id.starts_with("sc:") || id == "liked" || id.starts_with("scpl:") {
+                library_tracks(player.client(), &id).map_err(|e| failed(e.as_ref()))?
+            } else if !id.is_empty() {
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| format!("такого плейлиста в SoundCloud нет: {id}"))?;
+                player.client().playlist(id).map_err(|e| failed(e.as_ref()))?
+            } else {
+                playlist_named(player.client(), &query).map_err(|e| failed(e.as_ref()))?
+            };
             let first = tracks.first().cloned().ok_or("такого плейлиста в SoundCloud нет")?;
             if args.get("shuffle").and_then(Value::as_bool) == Some(true) {
                 pick::shuffle(&mut tracks);
@@ -554,39 +612,43 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             done(player, player.seek((from + delta * 1000.0).max(0.0) as u64))
         }
         // «поставь лайк» / «убери лайк»: лайки SoundCloud сами требуют логина, которого у плагина нет, поэтому
-        // лайк хранится на колонке (likes-local.json) и попадает в плейлист «Мне нравится».
+        // лайк хранится на колонке (likes-local.json) и попадает в «Мне нравится». Сердечко панели называет трек
+        // (`id`, «sc:<номер>»); голосовой лайк ничего не называет — это играющий трек.
         "like" => {
             let liked = args.get("liked").and_then(Value::as_bool).unwrap_or(true);
-            let track = player.current_track().ok_or("сейчас ничего не играет")?;
+            let id: u64 = match args.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => raw
+                    .trim_start_matches("sc:")
+                    .parse()
+                    .map_err(|_| format!("не разобрал номер трека: {raw}"))?,
+                None => player.current_track().ok_or("сейчас ничего не играет")?.id,
+            };
             let mut ids = load_local_likes();
-            ids.retain(|id| *id != track.id);
+            ids.retain(|old| *old != id);
             if liked {
-                ids.insert(0, track.id);
+                ids.insert(0, id);
                 ids.truncate(LOCAL_LIKES_MAX);
             }
             save_local_likes(&ids);
-            eprintln!("soundcloud: локальный лайк {}: {}", track.id, if liked { "поставлен" } else { "убран" });
+            eprintln!("soundcloud: локальный лайк {id}: {}", if liked { "поставлен" } else { "убран" });
             done(player, true)
         }
         "library" => {
             let client = player.client();
-            // Разделы самого слушателя первыми: «Мне нравится» (лайки профиля и лайки, поставленные на колонке),
-            // «рекомендации» вокруг них и новинки подписок; потом общесайтовые «новые треки» и «топ треков»;
-            // потом настоящие плейлисты и альбомы профиля.
-            let mut playlists: Vec<Value> = Vec::new();
-            if client.has_profile() || !load_local_likes().is_empty() {
-                playlists.push(json!({"ID": "sc:likes", "Title": "Мне нравится", "Author": "", "Art": "", "Url": ""}));
-            }
-            if client.has_profile() {
-                playlists.push(json!({"ID": "sc:rec", "Title": "Рекомендации", "Author": "", "Art": "", "Url": ""}));
-                playlists.push(json!({"ID": "sc:fresh", "Title": "Новинки подписок", "Author": "", "Art": "", "Url": ""}));
-            }
-            playlists.push(json!({"ID": "sc:new", "Title": "Новые треки", "Author": "", "Art": "", "Url": ""}));
-            playlists.push(json!({"ID": "sc:top", "Title": "Топ треков", "Author": "", "Art": "", "Url": ""}));
-            playlists.extend(
-                client
-                    .my_playlists()
-                    .map_err(|e| failed(e.as_ref()))?
+            // The YouTube-like categories of the player's SoundCloud section: «Мне нравится» (the panel adds
+            // that entry itself when `liked` is true), then the sections in order, then the profile's own
+            // playlists and albums under «Плейлисты».
+            let sections: Vec<Value> = [
+                ("sc:rec", "Рекомендации", "music"),
+                ("sc:fresh", "Новинки в подписках", "music"),
+                ("sc:radar", "Радар новинок", "radio"),
+                ("sc:top", "Треки из топа", "music"),
+            ]
+            .iter()
+            .map(|(id, label, icon)| json!({"id": id, "label": label, "icon": icon, "kind": "playlist"}))
+            .collect();
+            let playlists: Vec<Value> = match client.my_playlists() {
+                Ok(list) => list
                     .iter()
                     .map(|(id, title)| {
                         json!({
@@ -596,50 +658,23 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
                             "Art": "",
                             "Url": "",
                         })
-                    }),
-            );
-            Ok(json!({"value": json!({"playlists": playlists}), "state": remote(player)}))
+                    })
+                    .collect(),
+                // No profile (or its playlists are closed): the sections stay, the list is simply empty.
+                Err(e) => {
+                    eprintln!("soundcloud: медиатека: плейлисты профиля не получены: {e}");
+                    Vec::new()
+                }
+            };
+            Ok(json!({"value": json!({
+                "liked": client.has_profile() || !load_local_likes().is_empty(),
+                "sections": sections,
+                "playlists": playlists,
+            }), "state": remote(player)}))
         }
         "playlist_items" => {
             let id = text("id");
-            let tracks: Vec<Track> = match id.as_str() {
-                "sc:likes" => {
-                    let client = player.client();
-                    let mut tracks: Vec<Track> = Vec::new();
-                    let mut seen: HashSet<u64> = HashSet::new();
-                    let local = load_local_likes();
-                    if !local.is_empty() {
-                        // Лайки, поставленные на колонке, первыми: их слушатель отмечал сам.
-                        for t in client.by_ids(&local).map_err(|e| failed(e.as_ref()))? {
-                            if seen.insert(t.id) {
-                                tracks.push(t);
-                            }
-                        }
-                    }
-                    if client.has_profile() {
-                        match client.my_likes() {
-                            Ok((_, likes)) => tracks.extend(likes.into_iter().filter(|t| seen.insert(t.id))),
-                            Err(e) if tracks.is_empty() => return Err(failed(e.as_ref())),
-                            Err(e) => eprintln!("soundcloud: лайки профиля: {e}"),
-                        }
-                    }
-                    if tracks.is_empty() {
-                        return Err("лайков пока нет: поставьте лайк играющему треку или укажите профиль SoundCloud в настройках плагина".to_owned());
-                    }
-                    tracks
-                }
-                "sc:rec" => player.client().my_recommendations().map_err(|e| failed(e.as_ref()))?,
-                "sc:fresh" => player.client().my_fresh().map(|(_, tracks)| tracks).map_err(|e| failed(e.as_ref()))?,
-                "sc:new" => player.client().my_new_tracks().map_err(|e| failed(e.as_ref()))?,
-                "sc:top" => player.client().my_top_tracks().map_err(|e| failed(e.as_ref()))?,
-                other => {
-                    let id: u64 = other
-                        .trim_start_matches("scpl:")
-                        .parse()
-                        .map_err(|_| "такого плейлиста в SoundCloud нет".to_owned())?;
-                    player.client().playlist(id).map_err(|e| failed(e.as_ref()))?
-                }
-            };
+            let tracks = library_tracks(player.client(), &id).map_err(|e| failed(e.as_ref()))?;
             let items: Vec<Value> = tracks.iter().map(track_json).collect();
             Ok(json!({"value": json!({"tracks": items}), "state": remote(player)}))
         }
