@@ -1,6 +1,6 @@
 [package]
 name = "yajarvis-soundcloud"
-version = "0.0.38"
+version = "0.0.39"
 edition = "2024"
 license = "MIT"
 description = "SoundCloud for YaJarvis as a Rust package (kind: rust)"
@@ -21,8 +21,10 @@ name = "probe"
 path = "src/bin/probe.rs"
 
 [dependencies]
-# The plugin SDK lives in the YaJarvis repository (not on crates.io); pinned to the release the plugin is built for.
-jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", tag = "v0.10.28", features = ["process"] }
+# The plugin SDK lives in the AlisaStation repository (not on crates.io); pinned to the release the plugin is
+# built for. v0.11.14 carries protocol 2 (`serve_rpc`, `HostLink`), which the plugin needs to ask the core for
+# its VPN route while it runs.
+jarvis-plugin-sdk = { git = "https://github.com/EvilSlesh/AlisaStation", tag = "v0.11.14", features = ["process"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

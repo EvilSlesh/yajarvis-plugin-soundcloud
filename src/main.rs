@@ -1,9 +1,9 @@
 //! SoundCloud for YaJarvis as a Rust package: the speaker plays SoundCloud itself, without soundya.
 //!
-//! The core talks to the plugin over stdin / stdout in framed JSON, one call at a time (see `docs/NATIVE-PLUGINS.md`
-//! and `docs/PLUGINS.md` 5.6b of YaJarvis). stdout belongs to the protocol: diagnostics go to stderr only (they land
-//! in Jarvis's log). A call that runs over its time gets the plugin killed, and while a call is on the core sends
-//! nothing else: anything slow (the stream) runs on its own threads.
+//! The core talks to the plugin over stdin / stdout in framed JSON, protocol 2 (`"api": 2`): the core may have
+//! several calls on the plugin at once, and the plugin calls the core back (its VPN route) through `HostLink`
+//! (see `docs/NATIVE-PLUGINS.md` of AlisaStation). stdout belongs to the protocol: diagnostics go to stderr only
+//! (they land in Jarvis's log). Anything slow (the stream) runs on its own threads.
 //!
 //! Two ways in: the core's music player (`music`, `volume`: the model's `play_music`, «пауза», the button, the web
 //! player; see `provider`) and the plugin's own quick phrases (`command`: «саундклауд тбили», «саундклауд пауза»).
@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jarvis_plugin_sdk::{Map, Plugin, Response, Value, process};
+use jarvis_plugin_sdk::{Map, Plugin, Response, Value};
 use soundcloud_plugin::{
     alice, buffer,
     core_volume::{self, CoreVolume},
@@ -77,7 +77,7 @@ struct SoundCloud {
     info: Value,
     events: AtomicU64,
     last_event: Mutex<String>,
-    proxy_set: Mutex<bool>,
+    proxy_set: Arc<Mutex<bool>>,
     /// When the plugin was last used and asked what to play: phrases without the service's name depend on it.
     memory: Mutex<Memory>,
     /// «Подробный журнал»: every phrase the core hands over and every dialog event go to the log, not only the
@@ -109,7 +109,7 @@ impl SoundCloud {
             info,
             events: AtomicU64::new(0),
             last_event: Mutex::new(String::new()),
-            proxy_set: Mutex::new(false),
+            proxy_set: Arc::new(Mutex::new(false)),
             memory: Mutex::new(Memory::default()),
             verbose: AtomicBool::new(false),
             counting: Arc::new(AtomicBool::new(true)),
@@ -491,59 +491,38 @@ impl Plugin for SoundCloud {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
-    // The sdk's serve loop only answers the core; this plugin also asks the core once, at start, for
-    // its VPN route («network»), so the loop is written out here on the same frames.
-    use jarvis_plugin_sdk::process::{read_frame, write_frame, API};
-    let mut input = tokio::io::stdin();
-    let mut output = tokio::io::stdout();
-    let init = read_frame(&mut input).await?;
-    if init["method"] != "init" || init["params"]["api"] != API {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Unsupported plugin protocol"));
-    }
-    let settings = init["params"]["settings"].as_object().cloned().unwrap_or_default();
-    let info = init["params"]["info"].clone();
-    let plugin = SoundCloud::new(&settings, info);
-    eprintln!("soundcloud {VERSION}: запуск");
-    let route = match write_frame(&mut output, &serde_json::json!({"method": "network", "params": {}})).await {
-        Ok(()) => match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut input)).await {
-            Ok(Ok(frame)) => Some(frame),
-            _ => None,
-        },
-        Err(error) => {
-            eprintln!("soundcloud: запрос маршрута не ушёл: {error}");
-            None
-        }
-    };
-    let proxy = route.and_then(|frame| frame.get("result").cloned()).map(|r| route_proxy(&r));
-    match proxy {
-        Some(proxy) if !proxy.is_empty() => {
-            match plugin.player.client().set_proxy(&proxy) {
-                Ok(()) => *plugin.proxy_set.lock().unwrap() = true,
+    // Protocol 2 (`"api": 2`): the sdk's serve loop answers the core and lets the plugin call the core
+    // back at any time. The old hand-written loop wrote the route request into stdout where the core
+    // waited for the init answer — the core read it as that answer and refused the plugin. Now the
+    // VPN route is asked for in the background, the moment the plugin is up.
+    use jarvis_plugin_sdk::process::serve_rpc;
+    serve_rpc(|init, host| {
+        let plugin = SoundCloud::new(&init.settings, init.info);
+        eprintln!("soundcloud {VERSION}: запуск");
+        let client = plugin.player.client().clone();
+        let proxy_set = plugin.proxy_set.clone();
+        tokio::spawn(async move {
+            let route = match host.network().await {
+                Ok(route) => route,
+                Err(error) => {
+                    eprintln!("soundcloud: ядро не дало маршрут: {error}");
+                    return;
+                }
+            };
+            let proxy = route_proxy(&route);
+            if proxy.is_empty() {
+                eprintln!("soundcloud: маршрута у ядра нет, иду напрямую");
+                return;
+            }
+            match client.set_proxy(&proxy) {
+                Ok(()) => {
+                    *proxy_set.lock().unwrap() = true;
+                    eprintln!("soundcloud: иду через VPN ядра");
+                }
                 Err(e) => eprintln!("soundcloud: маршрут не принят: {e}"),
             }
-            eprintln!("soundcloud: иду через VPN ядра");
-        }
-        _ => eprintln!("soundcloud: маршрута у ядра нет, иду напрямую"),
-    }
-    write_frame(&mut output, &serde_json::json!({"result": {"api": API, "tools": plugin.tools()}})).await?;
-    loop {
-        let call = read_frame(&mut input).await?;
-        let method = call["method"].as_str().unwrap_or("");
-        let params = call["params"].clone();
-        let result = match method {
-            "shutdown" => break,
-            "configure" => {
-                plugin.configure(params.as_object().cloned().unwrap_or_default());
-                Ok(Value::Null)
-            }
-            _ => plugin.request(method, params).await,
-        };
-        let reply = match result {
-            Ok(value) => serde_json::json!({"result": value}),
-            Err(error) => serde_json::json!({"error": error}),
-        };
-        write_frame(&mut output, &reply).await?;
-    }
-    plugin.stop();
-    Ok(())
+        });
+        Ok(Box::new(plugin))
+    })
+    .await
 }
