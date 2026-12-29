@@ -10,14 +10,15 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     Res,
@@ -130,6 +131,89 @@ struct LikesCache {
     at: Instant,
     name: String,
     tracks: Vec<Track>,
+}
+
+/// The OAuth 2.1 login of the plugin (the documented flow with PKCE): the keys of the registered app and the
+/// token pair. The access token lives about an hour and the refresh token is single-use, so every refresh keeps
+/// the new pair in `auth.json` next to the client_id.
+#[derive(Clone, Deserialize, Serialize)]
+struct Auth {
+    client_id: String,
+    client_secret: String,
+    access_token: String,
+    refresh_token: String,
+    /// Unix seconds when the access token expires.
+    expires_at: u64,
+    username: String,
+}
+
+/// Where the login is kept, and the endpoints of the documented OAuth 2.1 (developers.soundcloud.com).
+const AUTH_FILE: &str = "auth.json";
+const AUTH_URL: &str = "https://secure.soundcloud.com/authorize";
+const TOKEN_URL: &str = "https://secure.soundcloud.com/oauth/token";
+const API_V1: &str = "https://api.soundcloud.com";
+/// The redirect URI to register for the app: after the login the code stays in the browser's address bar, and
+/// the user pastes it into the panel. Encoded, as it goes into the URL.
+const REDIRECT_URI: &str = "https%3A%2F%2Fsoundcloud.com%2F";
+
+/// A random hex string for the PKCE verifier and the state: `/dev/urandom` where there is one, a clock-mixed
+/// generator otherwise (a speaker, not a bank — but never the same twice in a row).
+fn random_hex(len: usize) -> String {
+    use std::io::Read;
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let mut buf = vec![0u8; len];
+        if file.read_exact(&mut buf).is_ok() {
+            return buf.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    static RUN: AtomicU64 = AtomicU64::new(0);
+    let mut mix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_default()
+        ^ ((std::process::id() as u64) << 32);
+    let mut out = String::with_capacity(len * 2);
+    for _ in 0..len {
+        mix = mix.wrapping_mul(6364136223846793005).wrapping_add(1103515245 | RUN.fetch_add(1, Ordering::Relaxed));
+        out.push_str(&format!("{:02x}", (mix >> 33) as u8));
+    }
+    out
+}
+
+/// The base64url of `bytes` without padding, as RFC 7636 wants the code challenge.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((chunk.get(1).copied().unwrap_or(0) as u32) << 8)
+            | chunk.get(2).copied().unwrap_or(0) as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/// The authorization code out of what the user pasted: the whole callback URL or the code itself.
+fn extract_code(pasted: &str) -> Option<String> {
+    if let Some(at) = pasted.find("code=") {
+        let rest = &pasted[at + 5..];
+        let code: String = rest.chars().take_while(|c| !matches!(c, '&' | '#' | ' ' | '\n')).collect();
+        if !code.is_empty() {
+            return Some(code);
+        }
+    }
+    let trimmed = pasted.trim();
+    if trimmed.len() >= 10 && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+        return Some(trimmed.to_owned());
+    }
+    None
 }
 
 /// A profile as the link SoundCloud resolves, «https://soundcloud.com/name», whatever page of it was given; a bare
@@ -474,6 +558,13 @@ pub struct Client {
     feed_cache: Arc<Mutex<Option<(Instant, Vec<Track>, Vec<Track>)>>>,
     /// The «радар новинок» (whose likes seeded it, when, the tracks), kept for `LIKES_FRESH`.
     radar_cache: Arc<Mutex<Option<(String, Instant, Vec<Track>)>>>,
+    /// The OAuth 2.1 login, when there is one (auth.json). Without it the plugin works as before and the likes
+    /// are kept on the speaker.
+    auth: Arc<Mutex<Option<Auth>>>,
+    /// The keys of the registered app from the plugin's settings; the secret is only needed for the login.
+    app_keys: Arc<Mutex<(String, String)>>,
+    /// The PKCE verifier and the state of the login on its way.
+    pending_login: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl Client {
@@ -504,6 +595,14 @@ impl Client {
             rec_cache: Arc::new(Mutex::new(None)),
             feed_cache: Arc::new(Mutex::new(None)),
             radar_cache: Arc::new(Mutex::new(None)),
+            auth: Arc::new(Mutex::new(
+                std::fs::read_to_string(AUTH_FILE)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Auth>(&raw).ok())
+                    .filter(|a: &Auth| !a.access_token.is_empty()),
+            )),
+            app_keys: Arc::new(Mutex::new((String::new(), String::new()))),
+            pending_login: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -729,7 +828,7 @@ impl Client {
     /// The open playlists and albums of the profile in the settings, (id, title), newest first; kept for
     /// `LIKES_FRESH` like the likes. Private ones are not shown without a login.
     pub fn my_playlists(&self) -> Res<Vec<(u64, String)>> {
-        let profile = self.profile.lock().unwrap().clone();
+        let profile = self.effective_profile();
         let link = profile_link(&profile).unwrap_or_default();
         if let Some((kept, at, list)) = self.playlists_cache.lock().unwrap().as_ref() {
             if *kept == link && at.elapsed() < LIKES_FRESH {
@@ -830,7 +929,7 @@ impl Client {
 
     /// The «новинки» of the profile in the plugin's settings (see `fresh`), kept for `LIKES_FRESH` like the likes.
     pub fn my_fresh(&self) -> Res<(String, Vec<Track>)> {
-        let profile = self.profile.lock().unwrap().clone();
+        let profile = self.effective_profile();
         let link = profile_link(&profile).unwrap_or_default();
         if let Some(c) = self.fresh_cache.lock().unwrap().as_ref().filter(|c| c.link == link && c.at.elapsed() < LIKES_FRESH) {
             return Ok((c.name.clone(), c.tracks.clone()));
@@ -845,7 +944,7 @@ impl Client {
     /// `REC_SEEDS` likes, without the likes themselves, the ones that can be played; kept for `LIKES_FRESH` like
     /// the likes. A failure of one seed does not fail the rest.
     pub fn my_recommendations(&self) -> Res<Vec<Track>> {
-        let profile = self.profile.lock().unwrap().clone();
+        let profile = self.effective_profile();
         let link = profile_link(&profile).unwrap_or_default();
         if let Some((kept, at, tracks)) = self.rec_cache.lock().unwrap().as_ref() {
             if *kept == link && at.elapsed() < LIKES_FRESH {
@@ -951,7 +1050,7 @@ impl Client {
     /// answers are merged, ordered newest first here (SoundCloud's own sort of a search slips), and kept for
     /// `LIKES_FRESH`. Needs a profile with likes to tell the taste from.
     pub fn my_radar(&self) -> Res<Vec<Track>> {
-        let profile = self.profile.lock().unwrap().clone();
+        let profile = self.effective_profile();
         let link = profile_link(&profile).unwrap_or_default();
         if let Some((kept, at, tracks)) = self.radar_cache.lock().unwrap().as_ref() {
             if *kept == link && at.elapsed() < LIKES_FRESH {
@@ -1085,7 +1184,7 @@ impl Client {
     /// The likes of the profile in the plugin's settings (see `likes`), up to `LIKES_MAX`: the ones read less than
     /// `LIKES_FRESH` ago if there are, else read anew and kept.
     pub fn my_likes(&self) -> Res<(String, Vec<Track>)> {
-        let profile = self.profile.lock().unwrap().clone();
+        let profile = self.effective_profile();
         let link = profile_link(&profile).unwrap_or_default();
         if let Some(c) = self.likes_cache.lock().unwrap().as_ref().filter(|c| c.link == link && c.at.elapsed() < LIKES_FRESH) {
             return Ok((c.name.clone(), c.tracks.clone()));
@@ -1109,6 +1208,266 @@ impl Client {
             *self.radar_cache.lock().unwrap() = None;
         }
         *current = profile;
+    }
+
+    // ————— The OAuth 2.1 login (developers.soundcloud.com): the keys of a registered app, PKCE, tokens —————
+
+    /// The keys of the registered app from the plugin's settings; they stand in for the scraped client_id.
+    pub fn set_app_keys(&self, client_id: &str, client_secret: &str) {
+        *self.app_keys.lock().unwrap() = (client_id.trim().to_owned(), client_secret.trim().to_owned());
+    }
+
+    /// Is somebody logged in.
+    pub fn authed(&self) -> bool {
+        self.auth.lock().unwrap().as_ref().is_some_and(|a| !a.access_token.is_empty())
+    }
+
+    /// The user name of the logged-in account; "" when nobody is.
+    pub fn auth_username(&self) -> String {
+        self.auth.lock().unwrap().as_ref().map(|a| a.username.clone()).unwrap_or_default()
+    }
+
+    /// The profile whose likes and playlists are read: the one from the settings, and when there is none, the
+    /// logged-in account. Without a login and without a setting this is "".
+    fn effective_profile(&self) -> String {
+        let profile = self.profile.lock().unwrap().clone();
+        if !profile.trim().is_empty() {
+            return profile;
+        }
+        self.auth_username()
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
+    }
+
+    /// A fresh access token, refreshing it when it is near its end: the access token lives about an hour and the
+    /// refresh token is single-use, so every refresh keeps the new pair.
+    fn access_token(&self) -> Res<String> {
+        let mut auth = self
+            .auth
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| ScError::Profile("нет логина SoundCloud".into()))?;
+        if auth.expires_at.saturating_sub(120) <= Self::now_secs() {
+            self.refresh(&mut auth)?;
+        }
+        Ok(auth.access_token.clone())
+    }
+
+    fn refresh(&self, auth: &mut Auth) -> Res<()> {
+        let resp = self
+            .agent()
+            .post(TOKEN_URL)
+            .set("Accept", "application/json")
+            .send_form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", &auth.client_id),
+                ("client_secret", &auth.client_secret),
+                ("refresh_token", &auth.refresh_token),
+            ])?;
+        let value: Value = resp.into_json()?;
+        self.save_tokens(auth, &value)
+    }
+
+    fn save_tokens(&self, auth: &mut Auth, value: &Value) -> Res<()> {
+        let access = value.get("access_token").and_then(Value::as_str).ok_or("SoundCloud не дал access_token")?;
+        auth.access_token = access.to_owned();
+        if let Some(refresh) = value.get("refresh_token").and_then(Value::as_str) {
+            auth.refresh_token = refresh.to_owned();
+        }
+        auth.expires_at = Self::now_secs() + value.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
+        let snapshot = auth.clone();
+        *self.auth.lock().unwrap() = Some(snapshot.clone());
+        if let Ok(raw) = serde_json::to_string(&snapshot) {
+            let _ = std::fs::write(AUTH_FILE, raw);
+        }
+        Ok(())
+    }
+
+    /// The login URL: the user opens it, signs in and allows the app; the code stays in the address bar. The
+    /// verifier and the state wait for the code.
+    pub fn start_login(&self) -> Res<String> {
+        let (id, secret) = self.app_keys.lock().unwrap().clone();
+        if secret.is_empty() {
+            return Err(
+                "сначала в настройках плагина укажите client_id и client_secret приложения, зарегистрированного на soundcloud.com/you/apps, а в redirect_uri — https://soundcloud.com/"
+                    .into(),
+            );
+        }
+        let id = if id.is_empty() { self.client_id(None)?.clone() } else { id };
+        let verifier = random_hex(32);
+        let state = random_hex(12);
+        let challenge = base64url(&Sha256::digest(verifier.as_bytes()));
+        *self.pending_login.lock().unwrap() = Some((verifier, state.clone()));
+        Ok(format!(
+            "{AUTH_URL}?client_id={id}&redirect_uri={REDIRECT_URI}&response_type=code&code_challenge={challenge}&code_challenge_method=S256&state={state}"
+        ))
+    }
+
+    /// Finish the login: the pasted code (or the whole callback URL) becomes the token pair, and the account
+    /// behind it is remembered. The likes and the playlists of the new account replace the cached ones.
+    pub fn finish_login(&self, pasted: &str) -> Res<String> {
+        let (id, secret) = self.app_keys.lock().unwrap().clone();
+        if id.is_empty() || secret.is_empty() {
+            return Err("нет ключей приложения: укажите client_id и client_secret в настройках плагина".into());
+        }
+        let code = extract_code(pasted).ok_or("не нашли код: скопируйте из адресной строки код после входа (или всю ссылку)")?;
+        let (verifier, _state) = self.pending_login.lock().unwrap().take().ok_or("вход закончился: нажмите «Войти» ещё раз")?;
+        let resp = self
+            .agent()
+            .post(TOKEN_URL)
+            .set("Accept", "application/json")
+            .send_form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", &id),
+                ("client_secret", &secret),
+                ("redirect_uri", "https://soundcloud.com/"),
+                ("code_verifier", &verifier),
+                ("code", &code),
+            ])?;
+        let value: Value = resp.into_json()?;
+        let mut auth = Auth {
+            client_id: id,
+            client_secret: secret,
+            access_token: String::new(),
+            refresh_token: String::new(),
+            expires_at: 0,
+            username: String::new(),
+        };
+        self.save_tokens(&mut auth, &value)?;
+        let name = self.me()?;
+        auth.username = name.clone();
+        *self.auth.lock().unwrap() = Some(auth.clone());
+        if let Ok(raw) = serde_json::to_string(&auth) {
+            let _ = std::fs::write(AUTH_FILE, raw);
+        }
+        *self.likes_cache.lock().unwrap() = None;
+        *self.playlists_cache.lock().unwrap() = None;
+        *self.fresh_cache.lock().unwrap() = None;
+        *self.rec_cache.lock().unwrap() = None;
+        *self.feed_cache.lock().unwrap() = None;
+        *self.radar_cache.lock().unwrap() = None;
+        eprintln!("soundcloud: вход в аккаунт {name}");
+        Ok(name)
+    }
+
+    /// The logged-in account (GET /me with the OAuth header).
+    fn me(&self) -> Res<String> {
+        let value = self.authed_get("/me")?;
+        value
+            .get("username")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or("SoundCloud не назвал аккаунт".into())
+    }
+
+    /// A GET to api.soundcloud.com with the OAuth header; a token refused before its time is refreshed once.
+    fn authed_get(&self, path: &str) -> Res<Value> {
+        for attempt in 0..2 {
+            let token = self.access_token()?;
+            let result = self
+                .agent()
+                .get(&format!("{API_V1}{path}"))
+                .set("Authorization", &format!("OAuth {token}"))
+                .set("Accept", "application/json")
+                .call();
+            match result {
+                Ok(resp) => return Ok(resp.into_json()?),
+                Err(ureq::Error::Status(401, _)) if attempt == 0 => {
+                    let mut auth = self.auth.lock().unwrap().clone().ok_or_else(|| ScError::Profile("нет логина SoundCloud".into()))?;
+                    auth.expires_at = 0;
+                    self.refresh(&mut auth)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!("the loop answers or returns")
+    }
+
+    /// Like or unlike a track in the logged-in account (the documented /likes endpoints). Without a login the
+    /// likes stay on the speaker (the provider keeps them in its own file).
+    pub fn set_track_like(&self, id: u64, liked: bool) -> Res<()> {
+        for attempt in 0..2 {
+            let token = self.access_token()?;
+            let result = self
+                .agent()
+                .request(if liked { "POST" } else { "DELETE" }, &format!("{API_V1}/likes/tracks/{id}"))
+                .set("Authorization", &format!("OAuth {token}"))
+                .set("Accept", "application/json")
+                .call();
+            match result {
+                Ok(resp) => {
+                    let _ = resp.into_string();
+                    eprintln!("soundcloud: лайк в аккаунте {}: {}", id, if liked { "поставлен" } else { "убран" });
+                    return Ok(());
+                }
+                Err(ureq::Error::Status(401, _)) if attempt == 0 => {
+                    let mut auth = self.auth.lock().unwrap().clone().ok_or_else(|| ScError::Profile("нет логина SoundCloud".into()))?;
+                    auth.expires_at = 0;
+                    self.refresh(&mut auth)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!("the loop answers or returns")
+    }
+
+    /// Forget the login: the tokens go with the file (SoundCloud's /disconnect is best effort) and the caches
+    /// of the account's tastes go with them.
+    pub fn logout(&self) {
+        if let Ok(token) = self.access_token() {
+            let _ = self
+                .agent()
+                .post(&format!("{API_V1}/disconnect"))
+                .set("Authorization", &format!("OAuth {token}"))
+                .set("Accept", "application/json")
+                .call();
+        }
+        *self.auth.lock().unwrap() = None;
+        let _ = std::fs::remove_file(AUTH_FILE);
+        *self.likes_cache.lock().unwrap() = None;
+        *self.playlists_cache.lock().unwrap() = None;
+        *self.fresh_cache.lock().unwrap() = None;
+        *self.rec_cache.lock().unwrap() = None;
+        *self.feed_cache.lock().unwrap() = None;
+        *self.radar_cache.lock().unwrap() = None;
+        eprintln!("soundcloud: выход из аккаунта");
+    }
+
+    /// The ids of the kept likes of the profile, without the network: for the panel's hearts.
+    pub fn cached_likes(&self) -> Vec<u64> {
+        self.likes_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.at.elapsed() < LIKES_FRESH)
+            .map(|c| c.tracks.iter().map(|t| t.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// The track counts of the library sections from the caches alone (no network): the counters the panel
+    /// shows until a list is read anew.
+    pub fn cache_counts(&self) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        if let Some(c) = self.likes_cache.lock().unwrap().as_ref().filter(|c| c.at.elapsed() < LIKES_FRESH) {
+            out.push(("sc:likes".into(), c.tracks.len()));
+        }
+        if let Some(c) = self.rec_cache.lock().unwrap().as_ref().filter(|(_, at, _)| at.elapsed() < LIKES_FRESH) {
+            out.push(("sc:rec".into(), c.2.len()));
+        }
+        if let Some(c) = self.fresh_cache.lock().unwrap().as_ref().filter(|c| c.at.elapsed() < LIKES_FRESH) {
+            out.push(("sc:fresh".into(), c.tracks.len()));
+        }
+        if let Some(c) = self.radar_cache.lock().unwrap().as_ref().filter(|(_, at, _)| at.elapsed() < LIKES_FRESH) {
+            out.push(("sc:radar".into(), c.2.len()));
+        }
+        if let Some((_, newest, top)) = self.feed_cache.lock().unwrap().as_ref().filter(|(at, _, _)| at.elapsed() < LIKES_FRESH) {
+            out.push(("sc:new".into(), newest.len()));
+            out.push(("sc:top".into(), top.len()));
+        }
+        out
     }
 
     /// Gets ready before the first request, so it does not wait: the client_id (read from the site, seconds on a slow
@@ -1137,12 +1496,30 @@ impl Client {
                 Ok((_, tracks)) => eprintln!("soundcloud: новинки подписок готовы заранее: {} за {} мс", tracks.len(), started.elapsed().as_millis()),
                 Err(e) => eprintln!("soundcloud: новинки подписок заранее не получены: {e}"),
             }
+            // The sections of the player's library with their counters: read ahead so the panel opens at once.
+            let started = Instant::now();
+            match self.my_recommendations() {
+                Ok(tracks) => eprintln!("soundcloud: рекомендации готовы заранее: {} за {} мс", tracks.len(), started.elapsed().as_millis()),
+                Err(e) => eprintln!("soundcloud: рекомендации заранее не получены: {e}"),
+            }
+            let started = Instant::now();
+            match self.my_radar() {
+                Ok(tracks) => eprintln!("soundcloud: радар новинок готов заранее: {} за {} мс", tracks.len(), started.elapsed().as_millis()),
+                Err(e) => eprintln!("soundcloud: радар новинок заранее не получен: {e}"),
+            }
+        }
+        // The global sections need no account.
+        let started = Instant::now();
+        match self.my_new_tracks() {
+            Ok(tracks) => eprintln!("soundcloud: новые и топ готовы заранее: по {} за {} мс", tracks.len(), started.elapsed().as_millis()),
+            Err(e) => eprintln!("soundcloud: новые и топ заранее не получены: {e}"),
         }
     }
 
-    /// A profile is set in the settings.
+    /// A profile is set in the settings or the plugin is logged in: either way there is an account whose
+    /// likes and playlists can be read.
     pub fn has_profile(&self) -> bool {
-        profile_link(&self.profile.lock().unwrap()).is_some()
+        !self.effective_profile().is_empty()
     }
 
     /// «Включи альбом …»: the best matching album; a playlist if no album has tracks.

@@ -17,6 +17,7 @@ use std::{
 };
 
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value};
+use serde_json::json;
 use soundcloud_plugin::{
     alice, buffer,
     core_volume::{self, CoreVolume},
@@ -129,6 +130,11 @@ impl SoundCloud {
         if let Some(profile) = settings.get("profile").and_then(Value::as_str) {
             self.player.client().set_profile(profile);
         }
+        // The keys of the registered SoundCloud app for the login; without them the plugin works as before.
+        if let Some(id) = settings.get("client_id").and_then(Value::as_str) {
+            let secret = settings.get("client_secret").and_then(Value::as_str).unwrap_or("");
+            self.player.client().set_app_keys(id, secret);
+        }
         let volume = settings.get("volume").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(100);
         self.player.set_volume(volume.clamp(5, 100) as u32);
         self.verbose.store(flag(settings.get("verbose_log"), false), Ordering::Release);
@@ -137,6 +143,34 @@ impl SoundCloud {
         let client = self.player.client().clone();
         if let Err(e) = std::thread::Builder::new().name("sc-warm-up".into()).spawn(move || client.warm_up()) {
             eprintln!("soundcloud: нет потока для подготовки: {e}");
+        }
+    }
+
+    /// The panel's buttons of the plugin card: the two-step login (the URL, then the code) and the logout.
+    fn panel_action(&self, params: &Value) -> Value {
+        let action = params["action"].as_str().unwrap_or("");
+        let step = params["step"].as_str().unwrap_or("");
+        let value = params["value"].as_str().unwrap_or("").trim().to_owned();
+        let client = self.player.client();
+        match (action, step) {
+            ("login", "") => match client.start_login() {
+                Ok(url) => json!({
+                    "message": format!(
+                        "Откройте ссылку, войдите в SoundCloud и разрешите доступ. Код останется в адресной строке — скопируйте его (или всю ссылку) и вставьте ниже.\n{url}"
+                    ),
+                    "prompt": {"step": "code", "label": "Код авторизации SoundCloud", "type": "text"},
+                }),
+                Err(e) => json!({"message": sc::spoken(e.as_ref())}),
+            },
+            ("login", "code") => match client.finish_login(&value) {
+                Ok(name) => json!({"message": format!("Готово: вошёл как {name}. Лайки теперь хранятся в аккаунте SoundCloud.")}),
+                Err(e) => json!({"message": sc::spoken(e.as_ref())}),
+            },
+            ("logout", "") => {
+                client.logout();
+                json!({"message": "Вышел из аккаунта SoundCloud. Лайки снова хранятся на колонке."})
+            }
+            _ => json!({"message": "Неизвестное действие карточки."}),
         }
     }
 
@@ -483,6 +517,11 @@ impl Plugin for SoundCloud {
             "event" => {
                 self.event(&params);
                 Box::pin(async { Ok(Value::Null) })
+            }
+            // The panel's buttons of the plugin card («Войти» / «Выйти»): the login wizard.
+            "panel.action" => {
+                let params = params.clone();
+                Box::pin(async move { Ok(self.panel_action(&params)) })
             }
             _ => Box::pin(async { Ok(Value::Null) }),
         }

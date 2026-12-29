@@ -1,6 +1,6 @@
 [package]
 name = "yajarvis-soundcloud"
-version = "0.0.41"
+version = "0.0.42"
 edition = "2024"
 license = "MIT"
 description = "SoundCloud for YaJarvis as a Rust package (kind: rust)"
@@ -28,6 +28,8 @@ jarvis-plugin-sdk = { git = "https://github.com/EvilSlesh/AlisaStation", tag = "
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# PKCE for the login: the code challenge is the base64url of the SHA-256 of the verifier.
+sha2 = "0.10"
 # The decoders soundya uses: MP3, AAC in ADTS and in (fragmented) MP4.
 symphonia = { version = "0.5.4", default-features = false, features = ["mp3", "aac", "isomp4"] }
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "sync", "process", "io-util", "io-std"] }

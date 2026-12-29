@@ -240,6 +240,16 @@ fn first(few: Vec<Track>, rest: Vec<Track>) -> Vec<Track> {
     few.into_iter().chain(rest.into_iter().filter(|t| !ids.contains(&t.id))).collect()
 }
 
+/// The ids of the liked tracks as the core's tracks are named («sc:<номер>»): the ones given on the speaker
+/// and the ones of the logged-in account when its likes are kept. No network: the caches only.
+fn liked_ids(player: &Player) -> Vec<String> {
+    let mut ids: HashSet<u64> = load_local_likes().into_iter().collect();
+    ids.extend(player.client().cached_likes());
+    let mut ids: Vec<u64> = ids.into_iter().collect();
+    ids.sort_unstable();
+    ids.iter().map(|id| format!("sc:{id}")).collect()
+}
+
 /// The core's `Track`.
 pub fn track_json(t: &Track) -> Value {
     json!({
@@ -301,12 +311,12 @@ pub fn snapshot(player: &Player) -> Value {
         "queue": left,
         // On the last track the radio may be bringing more: «дальше» waits for them.
         "can_next": left > 0 || status.as_ref().is_some_and(|s| s.running && s.filling),
-        // The panel's hearts (YaJarvis 0.10.33+): `can_like` shows them, `liked_ids` (as the core's tracks are
-        // named, «sc:<номер>») keeps them filled. Only the likes given on the speaker are known here; the
-        // profile's own likes live in SoundCloud and are read when «Мне нравится» is opened.
+        // The panel's hearts (YaJarvis 0.10.33+): `can_like` shows them. The ids are the liked tracks as the
+        // core's tracks are named («sc:<номер>»): the ones given on the speaker and the ones of the account
+        // when its likes are kept.
         "can_like": true,
-        "liked": track.as_ref().is_some_and(|t| load_local_likes().contains(&t.id)),
-        "liked_ids": load_local_likes().iter().map(|id| format!("sc:{id}")).collect::<Vec<_>>(),
+        "liked": track.as_ref().is_some_and(|t| liked_ids(player).contains(&format!("sc:{}", t.id))),
+        "liked_ids": liked_ids(player),
         "repeat": status.as_ref().is_some_and(|s| s.repeat),
         // The panel (YaJarvis 0.10.33) shows its «Радио» only to a source that tells it.
         "radio": player.radio_now(),
@@ -611,8 +621,8 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             let from = if absolute { 0.0 } else { player.position_ms() as f64 };
             done(player, player.seek((from + delta * 1000.0).max(0.0) as u64))
         }
-        // «поставь лайк» / «убери лайк»: лайки SoundCloud сами требуют логина, которого у плагина нет, поэтому
-        // лайк хранится на колонке (likes-local.json) и попадает в «Мне нравится». Сердечко панели называет трек
+        // «поставь лайк» / «убери лайк»: в аккаунте SoundCloud, когда есть логин (документированные /likes);
+        // без логина — на колонке (likes-local.json), всё работает как раньше. Сердечко панели называет трек
         // (`id`, «sc:<номер>»); голосовой лайк ничего не называет — это играющий трек.
         "like" => {
             let liked = args.get("liked").and_then(Value::as_bool).unwrap_or(true);
@@ -623,6 +633,11 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
                     .map_err(|_| format!("не разобрал номер трека: {raw}"))?,
                 None => player.current_track().ok_or("сейчас ничего не играет")?.id,
             };
+            let client = player.client();
+            if client.authed() {
+                client.set_track_like(id, liked).map_err(|e| failed(e.as_ref()))?;
+                return done(player, true);
+            }
             let mut ids = load_local_likes();
             ids.retain(|old| *old != id);
             if liked {
@@ -638,6 +653,10 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             // The YouTube-like categories of the player's SoundCloud section: «Мне нравится» (the panel adds
             // that entry itself when `liked` is true), then the sections in order, then the profile's own
             // playlists and albums under «Плейлисты».
+            // The counters of the sections from the caches alone (no network): they appear as the lists are
+            // read and kept, like YouTube's.
+            let counts = client.cache_counts();
+            let count_of = |id: &str| counts.iter().find(|(key, _)| key == id).map(|(_, n)| json!(*n));
             let sections: Vec<Value> = [
                 ("sc:rec", "Рекомендации", "music"),
                 ("sc:fresh", "Новинки в подписках", "music"),
@@ -645,7 +664,13 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
                 ("sc:top", "Треки из топа", "music"),
             ]
             .iter()
-            .map(|(id, label, icon)| json!({"id": id, "label": label, "icon": icon, "kind": "playlist"}))
+            .map(|(id, label, icon)| {
+                let mut section = json!({"id": id, "label": label, "icon": icon, "kind": "playlist"});
+                if let Some(count) = count_of(id) {
+                    section["count"] = count;
+                }
+                section
+            })
             .collect();
             let playlists: Vec<Value> = match client.my_playlists() {
                 Ok(list) => list
