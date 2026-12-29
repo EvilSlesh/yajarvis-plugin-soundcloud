@@ -112,6 +112,15 @@ pub const FRESH_MAX: usize = 100;
 const TAG_PAGES: usize = 5;
 const TAG_TAKE: usize = 40;
 const TAG_PER_AUTHOR: usize = 3;
+/// How many of the newest likes seed the «рекомендации»: similar tracks of each of them are read.
+const REC_SEEDS: usize = 5;
+/// The most «рекомендации» hold.
+const REC_MAX: usize = 100;
+/// The pool behind «новые треки» and «топ треков»: pages of a search of the whole SoundCloud.
+const FEED_PAGES: usize = 3;
+const FEED_LIMIT: &str = "50";
+/// The most «новые треки» and «топ треков» hold.
+const FEED_MAX: usize = 100;
 
 /// The likes last read: whose (the profile's link), when, the profile's name and the tracks.
 struct LikesCache {
@@ -457,6 +466,10 @@ pub struct Client {
     playlists_cache: Arc<Mutex<Option<(String, Instant, Vec<(u64, String)>)>>>,
     /// The newest tracks of the accounts it follows («новинки»), kept the same way.
     fresh_cache: Arc<Mutex<Option<LikesCache>>>,
+    /// The «рекомендации» assembled from the likes (whose link, when, the tracks), kept for `LIKES_FRESH`.
+    rec_cache: Arc<Mutex<Option<(String, Instant, Vec<Track>)>>>,
+    /// The global «новые треки» and «топ треков» (when, the two lists), kept for `LIKES_FRESH`.
+    feed_cache: Arc<Mutex<Option<(Instant, Vec<Track>, Vec<Track>)>>>,
 }
 
 impl Client {
@@ -484,6 +497,8 @@ impl Client {
             likes_cache: Arc::new(Mutex::new(None)),
             playlists_cache: Arc::new(Mutex::new(None)),
             fresh_cache: Arc::new(Mutex::new(None)),
+            rec_cache: Arc::new(Mutex::new(None)),
+            feed_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -820,6 +835,112 @@ impl Client {
         Ok((name, tracks))
     }
 
+    /// The «рекомендации» of the player's playlist section. SoundCloud has no recommendations endpoint without a
+    /// login (it answers 401), so they are assembled from the profile's likes: the similar tracks of the newest
+    /// `REC_SEEDS` likes, without the likes themselves, the ones that can be played; kept for `LIKES_FRESH` like
+    /// the likes. A failure of one seed does not fail the rest.
+    pub fn my_recommendations(&self) -> Res<Vec<Track>> {
+        let profile = self.profile.lock().unwrap().clone();
+        let link = profile_link(&profile).unwrap_or_default();
+        if let Some((kept, at, tracks)) = self.rec_cache.lock().unwrap().as_ref() {
+            if *kept == link && at.elapsed() < LIKES_FRESH {
+                return Ok(tracks.clone());
+            }
+        }
+        let (_, likes) = self.my_likes()?;
+        let seeds: Vec<Track> = likes.iter().take(REC_SEEDS).cloned().collect();
+        let mut seen: HashSet<u64> = likes.iter().map(|t| t.id).collect();
+        let pages: Vec<Res<Vec<Track>>> = thread::scope(|scope| {
+            let jobs: Vec<_> = seeds.iter().map(|seed| { let seed = seed.clone(); scope.spawn(move || self.related(&seed)) }).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("a related request failed".into()))).collect()
+        });
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut last_err = None;
+        for page in pages {
+            match page {
+                Ok(list) => tracks.extend(list.into_iter().filter(|t| seen.insert(t.id))),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tracks = self.hydrate(tracks)?;
+        let playable: Vec<Track> = tracks.into_iter().filter(|t| t.transcoding().is_some()).take(REC_MAX).collect();
+        if playable.is_empty() {
+            return Err(match last_err {
+                Some(e) => e,
+                None => ScError::Profile("у ваших лайков нет похожих играющихся треков".into()).into(),
+            });
+        }
+        eprintln!("soundcloud: рекомендации: {} треков вокруг {} лайков", playable.len(), seeds.len());
+        *self.rec_cache.lock().unwrap() = Some((link, Instant::now(), playable.clone()));
+        Ok(playable)
+    }
+
+    /// The pool behind «новые треки» and «топ треков»: pages of a search of the whole SoundCloud (`q=*`), the
+    /// playable ones, without duplicates. SoundCloud's own sort of this search is loose (the dates and the counts
+    /// come out of order), so both lists are ordered here, after the pool is read.
+    fn feed_pool(&self) -> Res<Vec<Track>> {
+        let step = FEED_LIMIT.parse::<usize>().unwrap_or(50);
+        let pages: Vec<Res<Vec<Track>>> = thread::scope(|scope| {
+            let jobs: Vec<_> = (0..FEED_PAGES)
+                .map(|page| {
+                    let offset = (page * step).to_string();
+                    scope.spawn(move || -> Res<Vec<Track>> {
+                        let v = self.api("/search/tracks", &[("q", "*"), ("limit", FEED_LIMIT), ("offset", offset.as_str())])?;
+                        Ok(serde_json::from_value::<Collection<Track>>(v)?.collection)
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("a feed page failed".into()))).collect()
+        });
+        let mut seen = HashSet::new();
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut last_err = None;
+        for page in pages {
+            match page {
+                Ok(list) => tracks.extend(list.into_iter().filter(|t| t.transcoding().is_some() && seen.insert(t.id))),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if tracks.is_empty() {
+            return Err(last_err.unwrap_or_else(|| "поиск SoundCloud ничего не прислал".into()));
+        }
+        Ok(tracks)
+    }
+
+    /// Both global lists at once, kept for `LIKES_FRESH`: the newest uploads first («новые треки») and the most
+    /// played first («топ треков»), the ones that can be played, originals first when that is the setting.
+    fn feeds(&self) -> Res<(Vec<Track>, Vec<Track>)> {
+        if let Some((_at, newest, top)) = self.feed_cache.lock().unwrap().as_ref().filter(|(at, _, _)| at.elapsed() < LIKES_FRESH) {
+            return Ok((newest.clone(), top.clone()));
+        }
+        let pool = self.feed_pool()?;
+        let by_date = |a: &Track, b: &Track| b.created_at.as_deref().unwrap_or_default().cmp(a.created_at.as_deref().unwrap_or_default());
+        let by_plays = |a: &Track, b: &Track| b.playback_count.unwrap_or(0).cmp(&a.playback_count.unwrap_or(0));
+        let mut newest = pool.clone();
+        newest.sort_by(by_date);
+        let mut top = pool;
+        top.sort_by(by_plays);
+        let newest: Vec<Track> = newest.into_iter().take(FEED_MAX).collect();
+        let top: Vec<Track> = top.into_iter().take(FEED_MAX).collect();
+        let newest = self.by_originals("", self.hydrate(newest)?.into_iter().filter(|t| t.transcoding().is_some()).collect());
+        let top = self.by_originals("", self.hydrate(top)?.into_iter().filter(|t| t.transcoding().is_some()).collect());
+        eprintln!("soundcloud: новые и топ: по {} треков из пула", newest.len().min(top.len()));
+        *self.feed_cache.lock().unwrap() = Some((Instant::now(), newest.clone(), top.clone()));
+        Ok((newest, top))
+    }
+
+    /// «Новые треки»: the newest uploads of the whole SoundCloud that can be played.
+    pub fn my_new_tracks(&self) -> Res<Vec<Track>> {
+        let (newest, _) = self.feeds()?;
+        Ok(newest)
+    }
+
+    /// «Топ треков»: the most played tracks of the whole SoundCloud.
+    pub fn my_top_tracks(&self) -> Res<Vec<Track>> {
+        let (_, top) = self.feeds()?;
+        Ok(top)
+    }
+
     /// The tracks of a genre or a mood by its SoundCloud tag («techno», «chill»): the most played of the first pages
     /// that can be played and fit it (`pick::unfit`), a few of an author at most, in a random order (a second
     /// «включи техно» is not the same list), originals first when that is the setting.
@@ -906,6 +1027,7 @@ impl Client {
             *self.likes_cache.lock().unwrap() = None;
             *self.playlists_cache.lock().unwrap() = None;
             *self.fresh_cache.lock().unwrap() = None;
+            *self.rec_cache.lock().unwrap() = None;
         }
         *current = profile;
     }

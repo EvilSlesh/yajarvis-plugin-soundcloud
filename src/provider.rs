@@ -5,7 +5,7 @@
 //! The core learns what plays only from the answers to its own calls (a plugin of this kind cannot tell it by
 //! itself): music started by the plugin's quick phrase «саундклауд …» stays unknown to it until the core asks.
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{collections::HashSet, sync::Arc, thread, time::Duration};
 
 use serde_json::{Value, json};
 
@@ -21,6 +21,25 @@ use crate::{
 /// The plugin's id in `plugin.json`: what the core calls the source.
 pub const SOURCE_ID: &str = "soundcloud";
 pub const SOURCE_NAME: &str = "SoundCloud";
+/// The likes given on the speaker by «поставь лайк» (the core's `like` op): SoundCloud's own likes need a login
+/// the plugin has not, so they are kept here as track ids, newest first, and join the «Мне нравится» playlist.
+/// The core starts the plugin in its own folder, and an update of the plugin leaves it as it is (like the queue).
+const LOCAL_LIKES: &str = "likes-local.json";
+/// The most locally given likes are kept.
+const LOCAL_LIKES_MAX: usize = 500;
+
+fn load_local_likes() -> Vec<u64> {
+    std::fs::read_to_string(LOCAL_LIKES)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<u64>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_local_likes(ids: &[u64]) {
+    if let Ok(raw) = serde_json::to_string(ids) {
+        let _ = std::fs::write(LOCAL_LIKES, raw);
+    }
+}
 /// How many of the next tracks the web player shows.
 const NEXT_SHOWN: usize = 5;
 /// The model hears the plugin's quick phrase too and asks the core to play the same a few seconds later: within
@@ -534,37 +553,94 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             let from = if absolute { 0.0 } else { player.position_ms() as f64 };
             done(player, player.seek((from + delta * 1000.0).max(0.0) as u64))
         }
+        // «поставь лайк» / «убери лайк»: лайки SoundCloud сами требуют логина, которого у плагина нет, поэтому
+        // лайк хранится на колонке (likes-local.json) и попадает в плейлист «Мне нравится».
+        "like" => {
+            let liked = args.get("liked").and_then(Value::as_bool).unwrap_or(true);
+            let track = player.current_track().ok_or("сейчас ничего не играет")?;
+            let mut ids = load_local_likes();
+            ids.retain(|id| *id != track.id);
+            if liked {
+                ids.insert(0, track.id);
+                ids.truncate(LOCAL_LIKES_MAX);
+            }
+            save_local_likes(&ids);
+            eprintln!("soundcloud: локальный лайк {}: {}", track.id, if liked { "поставлен" } else { "убран" });
+            done(player, true)
+        }
         "library" => {
-            let list = player
-                .client()
-                .my_playlists()
-                .map_err(|e| failed(e.as_ref()))?;
-            let playlists: Vec<Value> = list
-                .iter()
-                .map(|(id, title)| {
-                    json!({
-                        "ID": format!("scpl:{id}"),
-                        "Title": title,
-                        "Author": "",
-                        "Art": "",
-                        "Url": "",
-                    })
-                })
-                .collect();
+            let client = player.client();
+            // Разделы самого слушателя первыми: «Мне нравится» (лайки профиля и лайки, поставленные на колонке),
+            // «рекомендации» вокруг них и новинки подписок; потом общесайтовые «новые треки» и «топ треков»;
+            // потом настоящие плейлисты и альбомы профиля.
+            let mut playlists: Vec<Value> = Vec::new();
+            if client.has_profile() || !load_local_likes().is_empty() {
+                playlists.push(json!({"ID": "sc:likes", "Title": "Мне нравится", "Author": "", "Art": "", "Url": ""}));
+            }
+            if client.has_profile() {
+                playlists.push(json!({"ID": "sc:rec", "Title": "Рекомендации", "Author": "", "Art": "", "Url": ""}));
+                playlists.push(json!({"ID": "sc:fresh", "Title": "Новинки подписок", "Author": "", "Art": "", "Url": ""}));
+            }
+            playlists.push(json!({"ID": "sc:new", "Title": "Новые треки", "Author": "", "Art": "", "Url": ""}));
+            playlists.push(json!({"ID": "sc:top", "Title": "Топ треков", "Author": "", "Art": "", "Url": ""}));
+            playlists.extend(
+                client
+                    .my_playlists()
+                    .map_err(|e| failed(e.as_ref()))?
+                    .iter()
+                    .map(|(id, title)| {
+                        json!({
+                            "ID": format!("scpl:{id}"),
+                            "Title": title,
+                            "Author": "",
+                            "Art": "",
+                            "Url": "",
+                        })
+                    }),
+            );
             Ok(json!({"value": json!({"playlists": playlists}), "state": remote(player)}))
         }
         "playlist_items" => {
-            let id: u64 = text("id")
-                .trim_start_matches("scpl:")
-                .parse()
-                .map_err(|_| "такого плейлиста в SoundCloud нет".to_owned())?;
-            let items: Vec<Value> = player
-                .client()
-                .playlist(id)
-                .map_err(|e| failed(e.as_ref()))?
-                .iter()
-                .map(track_json)
-                .collect();
+            let id = text("id");
+            let tracks: Vec<Track> = match id.as_str() {
+                "sc:likes" => {
+                    let client = player.client();
+                    let mut tracks: Vec<Track> = Vec::new();
+                    let mut seen: HashSet<u64> = HashSet::new();
+                    let local = load_local_likes();
+                    if !local.is_empty() {
+                        // Лайки, поставленные на колонке, первыми: их слушатель отмечал сам.
+                        for t in client.by_ids(&local).map_err(|e| failed(e.as_ref()))? {
+                            if seen.insert(t.id) {
+                                tracks.push(t);
+                            }
+                        }
+                    }
+                    if client.has_profile() {
+                        match client.my_likes() {
+                            Ok((_, likes)) => tracks.extend(likes.into_iter().filter(|t| seen.insert(t.id))),
+                            Err(e) if tracks.is_empty() => return Err(failed(e.as_ref())),
+                            Err(e) => eprintln!("soundcloud: лайки профиля: {e}"),
+                        }
+                    }
+                    if tracks.is_empty() {
+                        return Err("лайков пока нет: поставьте лайк играющему треку или укажите профиль SoundCloud в настройках плагина".to_owned());
+                    }
+                    tracks
+                }
+                "sc:rec" => player.client().my_recommendations().map_err(|e| failed(e.as_ref()))?,
+                "sc:fresh" => player.client().my_fresh().map(|(_, tracks)| tracks).map_err(|e| failed(e.as_ref()))?,
+                "sc:new" => player.client().my_new_tracks().map_err(|e| failed(e.as_ref()))?,
+                "sc:top" => player.client().my_top_tracks().map_err(|e| failed(e.as_ref()))?,
+                other => {
+                    let id: u64 = other
+                        .trim_start_matches("scpl:")
+                        .parse()
+                        .map_err(|_| "такого плейлиста в SoundCloud нет".to_owned())?;
+                    player.client().playlist(id).map_err(|e| failed(e.as_ref()))?
+                }
+            };
+            let items: Vec<Value> = tracks.iter().map(track_json).collect();
             Ok(json!({"value": json!({"tracks": items}), "state": remote(player)}))
         }
         // No login to SoundCloud: no likes of its own, no library, no talk about what to play («respond»). The words
