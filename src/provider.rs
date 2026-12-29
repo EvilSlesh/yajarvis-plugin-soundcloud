@@ -26,7 +26,7 @@ pub const SOURCE_NAME: &str = "SoundCloud";
 /// The core starts the plugin in its own folder, and an update of the plugin leaves it as it is (like the queue).
 const LOCAL_LIKES: &str = "likes-local.json";
 /// The most locally given likes are kept.
-const LOCAL_LIKES_MAX: usize = 500;
+const LOCAL_LIKES_MAX: usize = 3000;
 
 fn load_local_likes() -> Vec<u64> {
     std::fs::read_to_string(LOCAL_LIKES)
