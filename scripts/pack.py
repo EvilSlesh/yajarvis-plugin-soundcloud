@@ -33,8 +33,8 @@ def main() -> None:
     # Manifest rules of YaJarvis (jarvis/core/src/plugins/mod.rs, Manifest::validate).
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,31}", manifest["id"]):
         fail("bad id")
-    if manifest["kind"] != "rust" or manifest["api"] != 1:
-        fail('need "kind": "rust" and "api": 1')
+    if manifest["kind"] != "rust" or manifest["api"] not in (1, 2):
+        fail('need "kind": "rust" and "api": 1 or 2')
     if manifest["main"] in ("data", "data.json", "plugin.json", ".") or not re.fullmatch(r"[A-Za-z0-9._-]+", manifest["main"]):
         fail("bad main")
     # Only these need an official package (YaJarvis 0.10.28, Manifest::validate, plugins/mod.rs:153-182);
