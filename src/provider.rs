@@ -697,10 +697,12 @@ mod tests {
     #[test]
     fn what_cannot_be_done_is_unknown_to_the_core() {
         let p = player();
-        for op in ["like", "respond", "whatever"] {
+        for op in ["respond", "whatever"] {
             let err = handle(&p, op, &json!({"query": "x"})).unwrap_err();
             assert!(err.contains("неизвестная"), "{op}: {err}");
         }
+        // «поставь лайк» с ничего неиграющим: свой ответ, не «неизвестная команда».
+        assert!(handle(&p, "like", &json!({"liked": true})).unwrap_err().contains("ничего не играет"));
         // «Моё любимое» without a profile in the settings: the reason in words, no network asked.
         let err = handle(&p, "play_liked", &json!({"shuffle": true})).unwrap_err();
         assert!(err.contains("не указан профиль"), "{err}");
